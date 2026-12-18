@@ -37,6 +37,20 @@ public struct POINT { public int x, y; }
 public struct BLENDFUNCTION { public byte BlendOp, BlendFlags, SourceConstantAlpha, AlphaFormat; }
 public struct BITMAPINFOHEADER { public int biSize, biWidth, biHeight; public short biPlanes, biBitCount; public int biCompression, biSizeImage, biXPelsPerMeter, biYPelsPerMeter, biClrUsed, biClrImportant; }
 [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int w, int hh, uint flags);
+// Sample time deltas across all logical processors. Kernel time includes idle.
+[DllImport("kernel32.dll")] private static extern bool GetSystemTimes(out long idle, out long kernel, out long user);
+private static long oldIdle, oldTotal;
+public static int CpuPercent() {
+    long idle, kernel, user;
+    if (!GetSystemTimes(out idle, out kernel, out user)) return -1;
+    long total = kernel + user;
+    long elapsed = total - oldTotal;
+    long rest = idle - oldIdle;
+    bool ready = oldTotal > 0 && elapsed > 0 && rest >= 0 && rest <= elapsed;
+    oldIdle = idle;
+    oldTotal = total;
+    return ready ? (int)Math.Round(100.0 * (elapsed - rest) / elapsed) : -1;
+}
 public struct RECT { public int Left, Top, Right, Bottom; }
 '@
 $modeFile = Join-Path $env:LOCALAPPDATA 'ci-widget.mode'
@@ -63,7 +77,59 @@ $hiddenFile = Join-Path $env:LOCALAPPDATA 'ci-widget.hidden'   # 있으면 다�
 # gh 조회는 별도 실행 공간에서 돌려 창이 멈추지 않게 한다
 # gh가 없으면 { problem = 'nogh' }, 로그인이 안 되어 있으면 { problem = 'noauth' } 하나만 돌려준다
 $fetch = {
-    param($Org, $Repos)
+    param($Org, $Repos, $jobCache)
+    function Invoke-WidgetQuery([string]$cliArgs) {
+        $psi = New-Object Diagnostics.ProcessStartInfo
+        $psi.FileName = $gh
+        $psi.Arguments = $cliArgs
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $psi.StandardOutputEncoding = [Text.Encoding]::UTF8
+
+        $proc = [Diagnostics.Process]::Start($psi)
+        try {
+
+            $stdout = $proc.StandardOutput.ReadToEndAsync()
+            $stderr = $proc.StandardError.ReadToEndAsync()
+            if (-not $proc.WaitForExit(15000)) { $proc.Kill(); throw 'GitHub timeout' }
+            if ($proc.ExitCode) { throw 'GitHub query failed' }
+            return $stdout.Result
+        } finally { $proc.Dispose() }
+    }
+    function Get-WidgetJobs($run) {
+        if ($run.url -notmatch ('^https://github\.com/' + [regex]::Escape($full) + '/actions/runs/(\d+)$')) { return }
+        $runId = $Matches[1]
+        $cacheKey = "$full/$runId/$($run.updatedAt)"
+        if ($run.status -eq 'completed' -and $jobCache.ContainsKey($cacheKey)) { return $jobCache[$cacheKey] }
+        $base = "api --hostname github.com repos/$full"
+        $data = Invoke-WidgetQuery "$base/actions/runs/$runId/jobs?filter=latest" | ConvertFrom-Json
+        $result = @()
+        $complete = $true
+        foreach ($j in $data.jobs) {
+            $key = ($j.name -split ' / ')[-1]
+            if ($run.name -eq 'it-ci' -and $key -notin 'gitleaks','rulecheck','sbom-grype-license','semgrep-alert','summary') { continue }
+            $flag = ''
+            if ($run.name -eq 'it-ci' -and $j.conclusion -eq 'success' -and $key -ne 'summary') {
+                $aid = "$full/job/" + [long]$j.id
+                if (!$jobCache.ContainsKey($aid)) {
+                    try {
+                        $notes = Invoke-WidgetQuery "$base/check-runs/$([long]$j.id)/annotations?per_page=100" | ConvertFrom-Json
+                        $jobCache[$aid] = [bool]($notes | Where-Object { $_.annotation_level -in 'warning','failure' })
+                    } catch { $complete = $false; $flag = 'unverified' }
+                }
+                if ($jobCache[$aid]) { $flag = 'advisory' }
+                if ($j.steps | Where-Object { $_.conclusion -in 'failure','timed_out' }) { $flag = 'advisory' }
+            }
+            $result += [pscustomobject]@{ key=$key; status=$j.status; conclusion=$j.conclusion; flag=$flag
+                start=$j.started_at; end=$j.completed_at; runner=$j.runner_name; url=$j.html_url
+                step=($j.steps | Where-Object status -eq 'in_progress' | Select-Object -First 1).name }
+        }
+        if ($complete -and $result.Count -eq 5 -and $run.status -eq 'completed') { $jobCache[$cacheKey] = $result }
+        return $result
+    }
+
     [Console]::OutputEncoding = [Text.Encoding]::UTF8
     # PATH에 없으면 위젯이 설치하는 자리(사용자 폴더)도 본다. 설치 직후에는 이 프로세스의 PATH에 아직 없다
     $gh = (Get-Command gh -ErrorAction SilentlyContinue).Source
@@ -81,7 +147,25 @@ $fetch = {
             [pscustomobject]@{ repo = $name; error = $true; message = ($err -split "`n")[0] }
             continue
         }
-        foreach ($x in (ConvertFrom-Json $json)) { $x | Add-Member repo $name -PassThru }
+        $prs = @{}; $starts = @{}
+        if ($full -match '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$') {
+            try {
+                $latest = Invoke-WidgetQuery "api --hostname github.com repos/$full/actions/runs?per_page=10" | ConvertFrom-Json
+                foreach ($run in $latest.workflow_runs) {
+                    $starts[$run.html_url] = $run.run_started_at
+                    $prs[$run.html_url] = ($run.pull_requests | Select-Object -First 1).number
+                }
+            } catch {}
+        }
+        foreach ($x in (ConvertFrom-Json $json)) {
+            if ($starts[$x.url]) { $x.createdAt = $starts[$x.url] }
+            if ($prs[$x.url]) { $x | Add-Member prNumber ([int]$prs[$x.url]) }
+            if ($full -match '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$' -and ($x.name -eq 'it-ci' -or $x.status -ne 'completed')) {
+                try { $tasks = @(Get-WidgetJobs $x); $x | Add-Member -NotePropertyName ciJobs -NotePropertyValue $tasks }
+                catch { $x | Add-Member jobError $true }
+            }
+            $x | Add-Member repo $name -PassThru
+        }
     }
 }
 
@@ -130,6 +214,7 @@ $T = @{
 }
 # 상태 → (표시 이름, 색, 속이 빈 점 여부). 색만으로 구분하지 않도록 항상 글자를 같이 쓴다
 $State = @{
+    advisory = '경고','queued',$false; unverified = '성공*','neutral',$true; unknown = '미확인','neutral',$true
     queued = '대기', 'queued', $true; waiting = '대기', 'queued', $true; pending = '대기', 'queued', $true
     in_progress = '실행 중', 'running', $false
     success = '성공', 'success', $false; failure = '실패', 'failure', $false; timed_out = '시간 초과', 'failure', $false
@@ -147,7 +232,7 @@ $TF = [Windows.Forms.TextFormatFlags]
 $flags = $TF::SingleLine -bor $TF::VerticalCenter -bor $TF::EndEllipsis -bor $TF::NoPrefix
 
 $form = New-Object Windows.Forms.Form -Property @{
-    Text = 'CI 현황'; TopMost = $true; Font = $fontBody; Size = '900,500'; MinimumSize = '720,260'
+    Text = 'CI 현황'; TopMost = $true; Font = $fontBody; Size = '956,640'; MinimumSize = '720,260'
     BackColor = $T.bg; ForeColor = $T.fg
 }
 $wa = [Windows.Forms.Screen]::PrimaryScreen.WorkingArea
@@ -155,7 +240,7 @@ $form.StartPosition = 'Manual'
 $form.Location = New-Object Drawing.Point(($wa.Right - $form.Width - 12), ($wa.Bottom - $form.Height - 12))
 
 # 머리: 제목·갱신 시각·요약 칩은 직접 그리고, 버튼만 컨트롤로 둔다
-$head = New-Object Windows.Forms.Panel -Property @{ Dock = 'Top'; Height = 78; BackColor = $T.bg }
+$head = New-Object Windows.Forms.Panel -Property @{ Dock = 'Top'; Height = 112; BackColor = $T.bg }
 $btn = New-Object Windows.Forms.Button -Property @{
     Text = '새로고침'; Size = '92,30'; FlatStyle = 'Flat'; BackColor = $T.surface; ForeColor = $T.fg
     Anchor = 'Top,Right'; Cursor = [Windows.Forms.Cursors]::Hand
@@ -202,7 +287,7 @@ $list = New-Object Windows.Forms.ListView -Property @{
 }
 $rowHeight = New-Object Windows.Forms.ImageList -Property @{ ImageSize = '1,28' }   # 행 높이 확보용
 $list.SmallImageList = $rowHeight
-foreach ($c in @(('상태', 96), ('저장소', 170), ('내용', 300), ('브랜치', 150), ('시작', 56), ('걸린 시간', 90))) {
+foreach ($c in @(('상태', 96), ('저장소 / 실행기', 148), ('내용', 300), ('브랜치 / 단계', 172), ('시작', 56), ('걸린 시간', 90))) {
     [void]$list.Columns.Add($c[0], $c[1])
 }
 # 안내 띠: gh가 없거나 로그인이 안 되어 있을 때 머리 아래에 원인과 해결 버튼을 띄운다
@@ -239,7 +324,7 @@ $Filters = @(
     @{ key = 'failure'; label = '실패';    empty = '최근 실패한 CI가 없습니다.' }
     @{ key = 'done';    label = '완료';    empty = '최근 완료된 CI가 없습니다.' }
 )
-function Set-Filter($key) { $script:filter = $key; Render $script:lastRuns }
+function Set-Filter($key) { $script:filter = $key; $script:isFilter = $true; try { Render $script:lastRuns } finally { $script:isFilter = $false } }
 function Add-Row($kind, $cells, $tag) {
     $it = [Windows.Forms.ListViewItem]::new([string[]]$cells)
     $it.Tag = @{ kind = $kind } + $tag
@@ -270,11 +355,24 @@ function Render($runs) {
     $now = Get-Date
     $script:problem = @($runs | Where-Object { $_.problem } | ForEach-Object { $_.problem })[0]
     $ok = @($runs | Where-Object { -not $_.error -and -not $_.problem })
+    foreach ($r in $ok) {
+        if ($r.status -ne 'completed' -and $r.ciJobs) {
+            if ($r.ciJobs | Where-Object status -eq 'in_progress') { $r.status = 'in_progress' }
+            elseif ($r.ciJobs | Where-Object { $_.status -in 'queued','pending','waiting','requested' }) { $r.status = 'queued' }
+        }
+    }
     $active = @($ok | Where-Object status -ne 'completed' | Sort-Object createdAt)
     $done = @($ok | Where-Object status -eq 'completed' | Sort-Object createdAt -Descending | Select-Object -First $DoneCount)
     $script:lastRuns = $runs
+    $focusRun = if (!($active | Where-Object name -eq 'it-ci')) { ($done | Where-Object name -eq 'it-ci' | Sort-Object updatedAt -Descending | Select-Object -First 1).url }
     $running = @($active | Where-Object status -eq 'in_progress')
     $queued = @($active | Where-Object status -ne 'in_progress')
+    $script:activePR = @{}
+    foreach ($key in 'running','queued') {
+        $group = if ($key -eq 'running') { $running } else { $queued }
+        $nums = @($group | Where-Object prNumber | Select-Object -ExpandProperty prNumber -Unique)
+        $script:activePR[$key] = if ($nums.Count) { '  #' + $nums[0] + $(if ($nums.Count -gt 1) { '+' + ($nums.Count-1) }) } else { '' }
+    }
     $failures = @($done | Where-Object { $State[$_.conclusion] -and $State[$_.conclusion][1] -eq 'failure' })
     $script:summary = @{
         all = $active.Count + $done.Count; running = $running.Count; queued = $queued.Count; failure = $failures.Count; done = $done.Count
@@ -310,10 +408,43 @@ function Render($runs) {
         $st = if ($State[$key]) { $State[$key] } else { $key, 'neutral', $true }
         $start = [DateTimeOffset]::Parse($x.createdAt).LocalDateTime
         $end = if ($x.status -eq 'completed') { [DateTimeOffset]::Parse($x.updatedAt).LocalDateTime } else { $now }
-        $title = if ($x.displayTitle) { $x.displayTitle } else { $x.name }
-        $it = Add-Row 'run' @($st[0], $x.repo, $title, $x.headBranch, $start.ToString('HH:mm'), (Span ($end - $start))) @{ url = $x.url; tone = $st[1]; hollow = $st[2] }
+        $title = if ($x.displayTitle) { "[$($x.name)] $($x.displayTitle)" } else { $x.name }
+        if ($x.prNumber) { $title = "#$($x.prNumber) $title" }
+        if ($x.jobError) { $title = "[상세 조회 실패] $title" }
+        $isIT = $x.name -eq 'it-ci'
+        $opened = $false
+        if ($isIT) {
+            $opened = if ($script:expanded.ContainsKey($x.url)) { $script:expanded[$x.url] } else { $x.status -ne 'completed' -or $x.url -eq $focusRun }
+            $arrow = if ($opened) { '▼' } else { '▶' }
+            $title = "$arrow $title"
+            if ($x.ciJobs | Where-Object flag -eq 'advisory') { $title = $title.Replace('[it-ci]','[it-ci · 경고]') }
+        }
+        $it = Add-Row 'run' @($st[0], $x.repo, $title, $x.headBranch, $start.ToString('HH:mm'), (Span ($end - $start))) @{ url = $x.url; tone = $st[1]; hollow = $st[2]; expand=$isIT; open=$opened }
         $it.ToolTipText = "$($x.name)`n$title`n$($x.headBranch)"
         if ($x.url -eq $sel) { $it.Selected = $true }
+        if ($opened) {
+            $labels = [ordered]@{gitleaks='Gitleaks'; rulecheck='Rulecheck'; 'sbom-grype-license'='SBOM · Grype · License'; 'semgrep-alert'='Semgrep'; summary='Summary'}
+            foreach ($k in $labels.Keys) {
+                $j = $x.ciJobs | Where-Object key -eq $k | Select-Object -First 1
+                $label = $labels[$k]
+                $clock = '—'; $elapsed = '—'
+                $phase = if (!$j) {
+                    if ($x.jobError -or $x.status -eq 'completed') { 'unknown' } else { 'waiting' }
+                } elseif ($j.status -ne 'completed') { $j.status } elseif ($j.flag) { $j.flag } else { $j.conclusion }
+                $statusInfo = if ($State[$phase]) { $State[$phase] } else { '미확인','neutral',$true }
+                if ($j.start -and $j.status -in 'completed','in_progress') {
+                    $js = [DateTimeOffset]::Parse($j.start).LocalDateTime
+                    $clock = $js.ToString('HH:mm')
+                    if ($j.end) { $elapsed = Span (([DateTimeOffset]::Parse($j.end).LocalDateTime) - $js) }
+                    elseif ($j.status -eq 'in_progress') { $elapsed = Span ($now - $js) }
+                }
+                $detail = if ($j.step) { $j.step } elseif ($j.flag -eq 'advisory') { '검사 경고 있음' } elseif ($j.flag -eq 'unverified') { '경고 조회 실패' } elseif ($phase -eq 'unknown') { '정보 없음' } else { '' }
+                $url = if ($j.url -match '^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/actions/runs/\d+/job/\d+$') { $j.url } else { $x.url }
+                $child = Add-Row 'run' @($statusInfo[0],$j.runner,"    └  $label",$detail,$clock,$elapsed) @{url=$url;tone=$statusInfo[1];hollow=$statusInfo[2];child=$true}
+                $child.ToolTipText = "$label · $($statusInfo[0])`n$detail`n$($x.headBranch)"
+                if ($url -eq $sel -and $url -ne $x.url) { $child.Selected = $true }
+            }
+        }
         }
     }
     $list.EndUpdate()
@@ -321,9 +452,10 @@ function Render($runs) {
     # 스크롤바 배치가 끝난 뒤 칸 폭을 다시 맞추도록 메시지 큐 뒤로 미룬다
     if ($list.IsHandleCreated) { [void]$list.BeginInvoke([Action]{ Fit-Columns }) }
     $failed = @($runs | Where-Object error)
-    $script:updated = $now
-    $script:note = if ($failed) { "조회 실패: $(($failed | ForEach-Object repo) -join ', ') — $($failed[0].message)" } else { '' }
-    $form.Text = if ($script:problem) { 'CI 현황 — 확인 필요' } else { "CI 현황 — 실행 중 $($script:summary.running) · 대기 $($script:summary.queued)" }
+    if (!$script:isFilter) { $script:updated = $now }
+    $script:queryFailed = [bool]$failed
+    $script:note = if ($ok | Where-Object jobError) { '하위 작업 확인 불가 · 전체 실행 상태 사용' } elseif ($failed) { "조회 실패: $(($failed | ForEach-Object repo) -join ', ') — $($failed[0].message)" } else { '' }
+    $form.Text = if ($script:problem -or $failed) { 'CI 현황 — 확인 필요' } else { "CI 현황 — 실행 중 $($script:summary.running) · 대기 $($script:summary.queued)" }
     Update-FixPanel
     $head.Invalidate(); $miniBar.Invalidate(); Update-Strip
 }
@@ -334,7 +466,7 @@ $head.Add_Paint({
     $g = $e.Graphics; $g.SmoothingMode = 'AntiAlias'
     [Windows.Forms.TextRenderer]::DrawText($g, 'CI 현황', $fontTitle, (New-Object Drawing.Point(12, 10)), $T.fg)
     $sub = if ($script:loading) { '불러오는 중…' }
-           elseif ($script:updated) { "갱신 $($script:updated.ToString('HH:mm:ss')) · $([int]($RefreshSec / 60))분마다 자동" }
+           elseif ($script:updated) { "갱신 $($script:updated.ToString('HH:mm:ss')) · $($RefreshSec)초마다 자동" }
            else { '' }
     $tw = [Windows.Forms.TextRenderer]::MeasureText('CI 현황', $fontTitle).Width
     [Windows.Forms.TextRenderer]::DrawText($g, $sub, $fontBody, (New-Object Drawing.Point((12 + $tw + 6), 15)), $T.muted)
@@ -357,6 +489,8 @@ $head.Add_Paint({
         $x += $w + 6
     }
     $script:chipRects = $rects
+    Draw-Ram $g
+    if (!$script:note) { [Windows.Forms.TextRenderer]::DrawText($g, "IT 검사 펼치기  ▶    ·    로그 열기  더블클릭",$fontSection,[Drawing.Rectangle]::new(($x+8),44,($head.Width-$x-18),24),$T.muted,$flags) }
     if ($script:note) {
         [Windows.Forms.TextRenderer]::DrawText($g, $script:note, $fontBody, (New-Object Drawing.Rectangle(($x + 6), 44, ($head.Width - $x - 20), 24)), $T.failure, $flags)
     }
@@ -369,7 +503,7 @@ $miniBar.Add_Paint({
     $h = $miniBar.Height
     [Windows.Forms.TextRenderer]::DrawText($g, 'CI', $fontTitle, (New-Object Drawing.Rectangle(12, 0, 36, $h)), $T.muted, $flags)
     $x = 50
-    if ($script:problem) {
+    if ($script:problem -or $script:queryFailed) {
         $b = New-Object Drawing.SolidBrush($T.queued); $g.FillEllipse($b, $x, [int](($h - 10) / 2), 10, 10); $b.Dispose()
         [Windows.Forms.TextRenderer]::DrawText($g, '확인 필요 · 펼쳐서 보기', $fontBold, (New-Object Drawing.Rectangle(($x + 16), 0, 200, $h)), $T.fg, $flags)
         return
@@ -380,7 +514,7 @@ $miniBar.Add_Paint({
         $cy = [int](($h - 10) / 2)
         if ($chip[2] -or -not $n) { $p = New-Object Drawing.Pen($tone, 1.8); $g.DrawEllipse($p, $x, $cy, 10, 10); $p.Dispose() }
         else { $b = New-Object Drawing.SolidBrush($tone); $g.FillEllipse($b, $x, $cy, 10, 10); $b.Dispose() }
-        $text = "$($chip[1]) $n"
+        $text = "$($chip[1]) $n$($script:activePR[$chip[0]])"
         [Windows.Forms.TextRenderer]::DrawText($g, $text, $fontBold, (New-Object Drawing.Rectangle(($x + 16), 0, 120, $h)), $(if ($n) { $T.fg } else { $T.muted }), $flags)
         $x += 16 + [Windows.Forms.TextRenderer]::MeasureText($text, $fontBold).Width + 18
     }
@@ -400,7 +534,7 @@ $list.Add_DrawItem({
     param($s, $e)
     $tag = $e.Item.Tag
     $g = $e.Graphics; $g.SmoothingMode = 'AntiAlias'
-    $bgc = if ($e.Item.Selected -and $tag.kind -eq 'run') { $T.selected } else { $T.surface }
+    $bgc = if ($e.Item.Selected -and $tag.kind -eq 'run') { $T.selected } elseif ($tag.child) { $T.bg } else { $T.surface }
     $b = New-Object Drawing.SolidBrush($bgc); $g.FillRectangle($b, $e.Bounds); $b.Dispose()
     if ($tag.kind -eq 'section') {
         $r = New-Object Drawing.Rectangle(($e.Bounds.X + 10), ($e.Bounds.Y + 6), ($e.Bounds.Width - 20), ($e.Bounds.Height - 6))
@@ -571,7 +705,7 @@ public class CiGhostWindow : NativeWindow {
     }
 }
 "@
-$StripW = 118; $StripH = 40
+$StripW = 254; $StripH = 40
 $stripPosFile = Join-Path $env:LOCALAPPDATA 'ci-widget.strip'   # 옮긴 막대 자리 "화면장치|x"(x는 작업표시줄 안 좌표, 비면 기본 자리)
 $script:stripDevice = $null
 # 작업표시줄 목록: 주(Shell_TrayWnd)와 다른 화면의 보조(Shell_SecondaryTrayWnd). 화면 장치 이름으로 구분한다
@@ -643,6 +777,32 @@ $script:sw = $null
 # 바탕은 거의 투명(알파 1)해서 작업표시줄이 비쳐 보이고, 클릭은 그대로 받는다.
 # 글자는 GDI+로 그린다. GDI(TextRenderer)는 32비트 비트맵의 알파를 0으로 지워 글자가 뚫린다.
 # -Solid: 고스트용. 작업표시줄 색 바탕을 깔아 어디 위에 있어도 읽히게 한다
+$script:cpu = [CiWidget.Native]::CpuPercent()
+function Draw-CpuBadge($g, [int]$width, [int]$height, [bool]$light, $dim) {
+    $n = $script:cpu
+    $ink = if ($n -lt 0) { $dim }
+           elseif ($n -ge 90) { if ($light) { C '#B91C1C' } else { $T.failure } }
+           elseif ($n -ge 75) { if ($light) { C '#A54B04' } else { C '#FFAB47' } }
+           elseif ($light) { C '#0369A1' } else { C '#67D6FF' }
+    $x = $width - 70; $cy = [int]($height / 2)
+    $pen = [Drawing.Pen]::new($ink,1.6)
+    $line = [Drawing.Pen]::new([Drawing.Color]::FromArgb(130,$dim),1)
+    $brush = [Drawing.SolidBrush]::new($ink)
+    try {
+        $g.DrawLine($line,($x-12),6,($x-12),($height-6))
+        $g.DrawRectangle($pen,$x,($cy-7),14,14)
+        $g.FillRectangle($brush,($x+4),($cy-3),6,6)
+        foreach ($d in 3,7,11) {
+            $g.DrawLine($pen,($x+$d),($cy-10),($x+$d),($cy-7))
+            $g.DrawLine($pen,($x+$d),($cy+7),($x+$d),($cy+10))
+            $g.DrawLine($pen,($x-3),($cy-7+$d),$x,($cy-7+$d))
+            $g.DrawLine($pen,($x+14),($cy-7+$d),($x+17),($cy-7+$d))
+        }
+        $label = if ($n -lt 0) { '—' } else { "$n%" }
+        $size = $g.MeasureString($label,$fontStripTitle)
+        $g.DrawString($label,$fontStripTitle,$brush,[single]($x+21),[single]($cy-$size.Height/2))
+    } finally { $pen.Dispose(); $line.Dispose(); $brush.Dispose() }
+}
 function Draw-Strip([Drawing.Graphics]$g, [int]$w, [int]$h, [switch]$Solid) {
     $g.SmoothingMode = 'AntiAlias'; $g.TextRenderingHint = 'AntiAliasGridFit'
     $g.Clear([Drawing.Color]::FromArgb(1, 0, 0, 0))
@@ -661,11 +821,13 @@ function Draw-Strip([Drawing.Graphics]$g, [int]$w, [int]$h, [switch]$Solid) {
     $zero = if ($light) { C '#A3ACB9' } else { C '#64748B' }
     # 실행 중은 밝은 초록(사용자 요청). 진한 초록(#15803D)은 8px 점에서 검게 보였다
     $tones = if ($light) { @{ running = C '#16A34A'; queued = C '#D97706' } } else { @{ running = $T.success; queued = $T.queued } }
+    Draw-CpuBadge $g $w $h $light $dim
+    $w -= 84
     $sf = New-Object Drawing.StringFormat -Property @{ LineAlignment = 'Center'; FormatFlags = 'NoWrap' }
     $b = New-Object Drawing.SolidBrush($dim); $g.DrawString('CI', $fontStripTitle, $b, (New-Object Drawing.RectangleF(2, 0, 30, $h)), $sf); $b.Dispose()
     $y = [int](($h - 36) / 2)
     # gh가 없거나 로그인이 안 됐으면 0/0 대신 '확인 필요'(0건과 헷갈리지 않게)
-    if ($script:problem) {
+    if ($script:problem -or $script:queryFailed) {
         $b = New-Object Drawing.SolidBrush($tones.queued); $g.FillEllipse($b, 33, ($y + 4), 10, 10); $b.Dispose()
         $b = New-Object Drawing.SolidBrush($fg); $g.DrawString('확인 필요', $fontStrip, $b, (New-Object Drawing.RectangleF(45, $y, ($w - 46), 18)), $sf); $b.Dispose()
         $b = New-Object Drawing.SolidBrush($dim); $g.DrawString('눌러서 보기', $fontStrip, $b, (New-Object Drawing.RectangleF(45, ($y + 18), ($w - 46), 18)), $sf); $b.Dispose()
@@ -677,7 +839,7 @@ function Draw-Strip([Drawing.Graphics]$g, [int]$w, [int]$h, [switch]$Solid) {
         if ($chip[2] -or -not $n) { $pen = New-Object Drawing.Pen($tone, 1.8); $g.DrawEllipse($pen, 33, ($y + 4), 9, 9); $pen.Dispose() }
         else { $b = New-Object Drawing.SolidBrush($tone); $g.FillEllipse($b, 33, ($y + 4), 10, 10); $b.Dispose() }
         $b = New-Object Drawing.SolidBrush($(if ($n) { $fg } else { $dim }))
-        $g.DrawString("$($chip[1]) $n", $fontStrip, $b, (New-Object Drawing.RectangleF(45, $y, ($w - 46), 18)), $sf); $b.Dispose()
+        $g.DrawString("$($chip[1]) $n$($script:activePR[$chip[0]])", $fontStrip, $b, (New-Object Drawing.RectangleF(45, $y, ($w - 46), 18)), $sf); $b.Dispose()
         $y += 18
     }
     $sf.Dispose()
@@ -791,9 +953,55 @@ function Attach-Strip {
 
 # --- 동작 -----------------------------------------------------------------
 $script:job = $null; $script:handle = $null; $script:updated = $null; $script:note = ''; $script:tick = 0; $script:loading = $false
+$script:ramData = $null
+$script:ramJob = $null
+function Start-RamSample {
+    if ($script:ramJob) { return }
+    $script:ramJob = [powershell]::Create().AddScript({
+        param($vmName)
+        $os = Get-CimInstance Win32_OperatingSystem -Property TotalVisibleMemorySize,FreePhysicalMemory -OperationTimeoutSec 4 -ErrorAction SilentlyContinue
+        $vm = if ($vmName) {
+            Get-CimInstance Win32_PerfFormattedData_BalancerStats_HyperVDynamicMemoryVM -OperationTimeoutSec 4 -ErrorAction SilentlyContinue |
+                Where-Object Name -eq $vmName | Select-Object -First 1
+        }
+        [pscustomobject]@{total=$os.TotalVisibleMemorySize; free=$os.FreePhysicalMemory; assigned=$vm.PhysicalMemory}
+    }).AddArgument([string]$cfg.vmName)
+    $script:ramHandle = $script:ramJob.BeginInvoke()
+}
+function Finish-RamSample {
+    if (!$script:ramJob -or !$script:ramHandle.IsCompleted) { return }
+    try { $script:ramData = @($script:ramJob.EndInvoke($script:ramHandle))[0] }
+    catch { $script:ramData = $null }
+    $script:ramJob.Dispose(); $script:ramJob = $null; $head.Invalidate()
+}
+function Draw-Ram($g) {
+    $m = $script:ramData
+    $caption = 'Windows RAM   조회 중'
+    $vmText = 'Hyper-V VM 할당   —'
+    $ratio = 0
+    if ($m.total -and $null -ne $m.free) {
+        $used = $m.total - $m.free
+        $ratio = $used / $m.total
+        $caption = 'Windows RAM   {0:N1} / {1:N1} GB    {2:0}%' -f ($used / 1MB),($m.total / 1MB),($ratio * 100)
+    } elseif ($m) { $caption = 'Windows RAM   확인 불가' }
+    if ($null -ne $m.assigned) { $vmText = 'Hyper-V VM 할당   {0:N2} GB' -f ($m.assigned / 1024) }
+    $ink = if ($ratio -ge 0.9) { $T.failure } elseif ($ratio -ge 0.75) { $T.queued } else { $T.running }
+    $bar = if ($cfg.vmName) { $head.Width - 540 } else { $head.Width - 306 }
+    $x = 286
+    $b = [Drawing.SolidBrush]::new($T.border); $g.FillRectangle($b,$x,88,$bar,7); $b.Dispose()
+    $b = [Drawing.SolidBrush]::new($ink); $g.FillRectangle($b,$x,88,[int]($bar*$ratio),7); $b.Dispose()
+    [Windows.Forms.TextRenderer]::DrawText($g,$caption,$fontBold,[Drawing.Rectangle]::new(13,77,270,28),$T.fg,$flags)
+    if (!$cfg.vmName) { return }
+    [Windows.Forms.TextRenderer]::DrawText($g,$vmText,$fontBold,[Drawing.Rectangle]::new(($head.Width-238),77,230,28),$T.fg,$flags)
+}
+
+$script:activePR = @{}
+$script:expanded = @{}
+$script:jobCache = @{}
 function Start-Fetch {
+    if (!$script:job -and $script:jobCache.Count -gt 180) { $script:jobCache.Clear() }
     if ($script:job) { return }
-    $script:job = [powershell]::Create().AddScript($fetch).AddArgument($Org).AddArgument($Repos)
+    $script:job = [powershell]::Create().AddScript($fetch).AddArgument($Org).AddArgument($Repos).AddArgument($script:jobCache)
     $script:handle = $script:job.BeginInvoke()
     $script:loading = $true; $btn.Enabled = $false; $btn.Text = '불러오는 중'; $head.Invalidate()
 }
@@ -841,7 +1049,7 @@ function Set-Mini([bool]$on) {
     if ($on) {
         $script:fullSize = $form.Size
         $head.Visible = $false; $list.Visible = $false; $fix.Visible = $false; $miniBar.Visible = $true
-        $form.FormBorderStyle = 'None'; $form.MinimumSize = '0,0'; $form.Size = '400,48'
+        $form.FormBorderStyle = 'None'; $form.MinimumSize = '0,0'; $form.Size = '528,48'
     } else {
         $miniBar.Visible = $false; $head.Visible = $true; $list.Visible = $true; Update-FixPanel
         $form.FormBorderStyle = 'Sizable'; $form.Size = $script:fullSize; $form.MinimumSize = '720,260'
@@ -874,6 +1082,14 @@ function Open-Selected {
 
 $btn.Add_Click({ $script:tick = 0; Start-Fetch })
 $pin.Add_CheckedChanged({ $form.TopMost = $pin.Checked })
+$list.Add_MouseClick({
+    param($sender,$e)
+    $hit=$list.HitTest($e.Location)
+    if ($hit.Item -and $hit.Item.Tag.expand -and $hit.SubItem -eq $hit.Item.SubItems[2]) {
+        $script:expanded[$hit.Item.Tag.url] = !$hit.Item.Tag.open
+        Set-Filter $script:filter
+    }
+})
 $list.Add_DoubleClick({ Open-Selected })
 $list.Add_KeyDown({ param($s, $e) if ($e.KeyCode -eq 'Enter') { Open-Selected } })
 # 구분 행·빈 행은 선택되지 않게 한다
@@ -919,9 +1135,12 @@ $form.Add_Load({
 $startMini = $Mini -or (-not $Snapshot -and (Test-Path $modeFile) -and (Get-Content $modeFile -Raw) -match 'mini')
 Place-Head
 
+Start-RamSample
 if ($Snapshot) {
     Start-Fetch
     while (-not (Finish-Fetch)) { Start-Sleep -Milliseconds 200 }
+    Finish-RamSample
+    $script:cpu = [CiWidget.Native]::CpuPercent()
     $form.Show(); if ($startMini) { Set-Mini $true }; 1..5 | ForEach-Object { [Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 100 }
     $bmp = New-Object Drawing.Bitmap($form.Width, $form.Height)
     $form.DrawToBitmap($bmp, (New-Object Drawing.Rectangle(0, 0, $form.Width, $form.Height)))
@@ -937,7 +1156,12 @@ if ($Snapshot) {
 
 $script:exiting = $false; $script:stripTick = 0
 $timer = New-Object Windows.Forms.Timer -Property @{ Interval = 1000 }
+$script:ramTicks=0
 $timer.Add_Tick({
+    $sample = [CiWidget.Native]::CpuPercent()
+    if ($script:cpu -ne $sample) { $script:cpu = $sample; Update-Strip }
+    Finish-RamSample
+    if (++$script:ramTicks -ge 5) { $script:ramTicks=0; Start-RamSample }
     [void](Finish-Fetch)
     Finish-GhInstall
     # gh가 없거나 로그인이 안 된 동안은 15초마다 다시 확인한다(gh 없음은 네트워크를 안 쓰고, 미로그인은 첫 저장소에서 바로 멈춘다)

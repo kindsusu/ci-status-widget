@@ -1,5 +1,6 @@
 {
   "org": "your-org",
   "repos": ["repo-a", "repo-b", "other-org/repo-c"],
-  "refreshSeconds": 180
+  "refreshSeconds": 180,
+  "vmName": ""
 }
