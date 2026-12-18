@@ -705,7 +705,7 @@ public class CiGhostWindow : NativeWindow {
     }
 }
 "@
-$StripW = 254; $StripH = 40
+$StripW = 186; $StripH = 40
 $stripPosFile = Join-Path $env:LOCALAPPDATA 'ci-widget.strip'   # 옮긴 막대 자리 "화면장치|x"(x는 작업표시줄 안 좌표, 비면 기본 자리)
 $script:stripDevice = $null
 # 작업표시줄 목록: 주(Shell_TrayWnd)와 다른 화면의 보조(Shell_SecondaryTrayWnd). 화면 장치 이름으로 구분한다
@@ -778,30 +778,23 @@ $script:sw = $null
 # 글자는 GDI+로 그린다. GDI(TextRenderer)는 32비트 비트맵의 알파를 0으로 지워 글자가 뚫린다.
 # -Solid: 고스트용. 작업표시줄 색 바탕을 깔아 어디 위에 있어도 읽히게 한다
 $script:cpu = [CiWidget.Native]::CpuPercent()
-function Draw-CpuBadge($g, [int]$width, [int]$height, [bool]$light, $dim) {
-    $n = $script:cpu
+function Draw-UsageBadge($g, [int]$x, [int]$cy, [int]$n, [bool]$memory, [bool]$light, $dim) {
     $ink = if ($n -lt 0) { $dim }
            elseif ($n -ge 90) { if ($light) { C '#B91C1C' } else { $T.failure } }
            elseif ($n -ge 75) { if ($light) { C '#A54B04' } else { C '#FFAB47' } }
+           elseif ($memory) { if ($light) { C '#6D28D9' } else { C '#C4A3FF' } }
            elseif ($light) { C '#0369A1' } else { C '#67D6FF' }
-    $x = $width - 70; $cy = [int]($height / 2)
-    $pen = [Drawing.Pen]::new($ink,1.6)
-    $line = [Drawing.Pen]::new([Drawing.Color]::FromArgb(130,$dim),1)
+    $label = if ($memory) { 'RAM' } else { 'CPU' }
+    $value = if ($n -lt 0) { '—' } else { "$n%" }
     $brush = [Drawing.SolidBrush]::new($ink)
+    $format = [Drawing.StringFormat]::GenericTypographic
     try {
-        $g.DrawLine($line,($x-12),6,($x-12),($height-6))
-        $g.DrawRectangle($pen,$x,($cy-7),14,14)
-        $g.FillRectangle($brush,($x+4),($cy-3),6,6)
-        foreach ($d in 3,7,11) {
-            $g.DrawLine($pen,($x+$d),($cy-10),($x+$d),($cy-7))
-            $g.DrawLine($pen,($x+$d),($cy+7),($x+$d),($cy+10))
-            $g.DrawLine($pen,($x-3),($cy-7+$d),$x,($cy-7+$d))
-            $g.DrawLine($pen,($x+14),($cy-7+$d),($x+17),($cy-7+$d))
-        }
-        $label = if ($n -lt 0) { '—' } else { "$n%" }
-        $size = $g.MeasureString($label,$fontStripTitle)
-        $g.DrawString($label,$fontStripTitle,$brush,[single]($x+21),[single]($cy-$size.Height/2))
-    } finally { $pen.Dispose(); $line.Dispose(); $brush.Dispose() }
+        $format.LineAlignment = 'Center'
+        $format.FormatFlags = $format.FormatFlags -bor [Drawing.StringFormatFlags]::NoWrap
+        $g.DrawString($label, $fontStrip, $brush, [Drawing.RectangleF]::new($x,($cy-9),28,18), $format)
+        $format.Alignment = 'Far'
+        $g.DrawString($value, $fontStrip, $brush, [Drawing.RectangleF]::new(($x+27),($cy-9),30,18), $format)
+    } finally { $format.Dispose(); $brush.Dispose() }
 }
 function Draw-Strip([Drawing.Graphics]$g, [int]$w, [int]$h, [switch]$Solid) {
     $g.SmoothingMode = 'AntiAlias'; $g.TextRenderingHint = 'AntiAliasGridFit'
@@ -821,25 +814,38 @@ function Draw-Strip([Drawing.Graphics]$g, [int]$w, [int]$h, [switch]$Solid) {
     $zero = if ($light) { C '#A3ACB9' } else { C '#64748B' }
     # 실행 중은 밝은 초록(사용자 요청). 진한 초록(#15803D)은 8px 점에서 검게 보였다
     $tones = if ($light) { @{ running = C '#16A34A'; queued = C '#D97706' } } else { @{ running = $T.success; queued = $T.queued } }
-    Draw-CpuBadge $g $w $h $light $dim
-    $w -= 84
+    $m = $script:ramData
+    $ram = if ($m.total -and $null -ne $m.free) { [int][Math]::Round(100 * (1 - $m.free / $m.total)) } else { -1 }
+    $sep = $w - 68
+    $line = [Drawing.Pen]::new([Drawing.Color]::FromArgb(130,$dim),1)
+    $g.DrawLine($line,$sep,6,$sep,($h-6)); $line.Dispose()
+    $startX = $sep + 5
+    $cy = [int]($h/2)
+    Draw-UsageBadge $g $startX ($cy-9) $script:cpu $false $light $dim
+    Draw-UsageBadge $g $startX ($cy+9) $ram $true $light $dim
+    $w = $sep
     $sf = New-Object Drawing.StringFormat -Property @{ LineAlignment = 'Center'; FormatFlags = 'NoWrap' }
     $b = New-Object Drawing.SolidBrush($dim); $g.DrawString('CI', $fontStripTitle, $b, (New-Object Drawing.RectangleF(2, 0, 30, $h)), $sf); $b.Dispose()
     $y = [int](($h - 36) / 2)
     # gh가 없거나 로그인이 안 됐으면 0/0 대신 '확인 필요'(0건과 헷갈리지 않게)
     if ($script:problem -or $script:queryFailed) {
-        $b = New-Object Drawing.SolidBrush($tones.queued); $g.FillEllipse($b, 33, ($y + 4), 10, 10); $b.Dispose()
-        $b = New-Object Drawing.SolidBrush($fg); $g.DrawString('확인 필요', $fontStrip, $b, (New-Object Drawing.RectangleF(45, $y, ($w - 46), 18)), $sf); $b.Dispose()
-        $b = New-Object Drawing.SolidBrush($dim); $g.DrawString('눌러서 보기', $fontStrip, $b, (New-Object Drawing.RectangleF(45, ($y + 18), ($w - 46), 18)), $sf); $b.Dispose()
+        $b = New-Object Drawing.SolidBrush($tones.queued); $g.FillEllipse($b, 24, ($y + 4), 10, 10); $b.Dispose()
+        $b = New-Object Drawing.SolidBrush($fg); $g.DrawString('확인 필요', $fontStrip, $b, (New-Object Drawing.RectangleF(36, $y, ($w - 37), 18)), $sf); $b.Dispose()
+        $b = New-Object Drawing.SolidBrush($dim); $g.DrawString('눌러서 보기', $fontStrip, $b, (New-Object Drawing.RectangleF(36, ($y + 18), ($w - 37), 18)), $sf); $b.Dispose()
         $sf.Dispose(); return
     }
     foreach ($chip in @(('running', '실행 중', $false), ('queued', '대기', $true))) {
         $n = $script:summary[$chip[0]]
         $tone = if ($n) { $tones[$chip[0]] } else { $zero }
-        if ($chip[2] -or -not $n) { $pen = New-Object Drawing.Pen($tone, 1.8); $g.DrawEllipse($pen, 33, ($y + 4), 9, 9); $pen.Dispose() }
-        else { $b = New-Object Drawing.SolidBrush($tone); $g.FillEllipse($b, 33, ($y + 4), 10, 10); $b.Dispose() }
+        if ($chip[2] -or -not $n) { $pen = New-Object Drawing.Pen($tone, 1.8); $g.DrawEllipse($pen, 24, ($y + 4), 9, 9); $pen.Dispose() }
+        else { $b = New-Object Drawing.SolidBrush($tone); $g.FillEllipse($b, 24, ($y + 4), 10, 10); $b.Dispose() }
         $b = New-Object Drawing.SolidBrush($(if ($n) { $fg } else { $dim }))
-        $g.DrawString("$($chip[1]) $n$($script:activePR[$chip[0]])", $fontStrip, $b, (New-Object Drawing.RectangleF(45, $y, ($w - 46), 18)), $sf); $b.Dispose()
+        $ciText = "$($chip[1]) $n$($script:activePR[$chip[0]])"
+        if ($g.MeasureString($ciText,$fontStrip).Width -gt ($w-37)) {
+            $ciText = $n.ToString() + $script:activePR[$chip[0]]
+            $ciText = $(if ($chip[2]) { '대기 ' } else { '실행 ' }) + $ciText.Trim().Replace('  ',' ')
+        }
+        $g.DrawString($ciText, $fontStrip, $b, (New-Object Drawing.RectangleF(36, $y, ($w - 37), 18)), $sf); $b.Dispose()
         $y += 18
     }
     $sf.Dispose()
@@ -972,7 +978,7 @@ function Finish-RamSample {
     if (!$script:ramJob -or !$script:ramHandle.IsCompleted) { return }
     try { $script:ramData = @($script:ramJob.EndInvoke($script:ramHandle))[0] }
     catch { $script:ramData = $null }
-    $script:ramJob.Dispose(); $script:ramJob = $null; $head.Invalidate()
+    $script:ramJob.Dispose(); $script:ramJob = $null; $head.Invalidate(); Update-Strip
 }
 function Draw-Ram($g) {
     $m = $script:ramData
