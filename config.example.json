@@ -2,5 +2,10 @@
   "org": "your-org",
   "repos": ["repo-a", "repo-b", "other-org/repo-c"],
   "refreshSeconds": 180,
-  "vmName": ""
+  "vmName": "",
+  "runnerAliases": [
+    { "repo": "your-org/repo-a", "id": 101, "name": "windows-runner", "pc": "Desktop-A" },
+    { "repo": "your-org/repo-a", "id": 102, "name": "linux-runner", "pc": "Desktop-A" },
+    { "repo": "your-org/repo-a", "id": 103, "name": "backup-runner", "pc": "Desktop-B" }
+  ]
 }

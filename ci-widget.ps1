@@ -77,7 +77,7 @@ $hiddenFile = Join-Path $env:LOCALAPPDATA 'ci-widget.hidden'   # 있으면 다�
 # gh 조회는 별도 실행 공간에서 돌려 창이 멈추지 않게 한다
 # gh가 없으면 { problem = 'nogh' }, 로그인이 안 되어 있으면 { problem = 'noauth' } 하나만 돌려준다
 $fetch = {
-    param($Org, $Repos, $jobCache)
+    param($Org, $Repos, $jobCache, $mappedRepos)
     function Invoke-WidgetQuery([string]$cliArgs) {
         $psi = New-Object Diagnostics.ProcessStartInfo
         $psi.FileName = $gh
@@ -104,7 +104,8 @@ $fetch = {
         $cacheKey = "$full/$runId/$($run.updatedAt)"
         if ($run.status -eq 'completed' -and $jobCache.ContainsKey($cacheKey)) { return $jobCache[$cacheKey] }
         $base = "api --hostname github.com repos/$full"
-        $data = Invoke-WidgetQuery "$base/actions/runs/$runId/jobs?filter=latest" | ConvertFrom-Json
+        $data = Invoke-WidgetQuery "$base/actions/runs/$runId/jobs?filter=latest&per_page=100" | ConvertFrom-Json
+        if ($data.total_count -gt 100) { throw 'Job list incomplete' }
         $result = @()
         $complete = $true
         foreach ($j in $data.jobs) {
@@ -123,10 +124,12 @@ $fetch = {
                 if ($j.steps | Where-Object { $_.conclusion -in 'failure','timed_out' }) { $flag = 'advisory' }
             }
             $result += [pscustomobject]@{ key=$key; status=$j.status; conclusion=$j.conclusion; flag=$flag
-                start=$j.started_at; end=$j.completed_at; runner=$j.runner_name; url=$j.html_url
+                start=$j.started_at; end=$j.completed_at; runner=$j.runner_name; runnerId=[long]$j.runner_id; repository=$full; url=$j.html_url
                 step=($j.steps | Where-Object status -eq 'in_progress' | Select-Object -First 1).name }
         }
-        if ($complete -and $result.Count -eq 5 -and $run.status -eq 'completed') { $jobCache[$cacheKey] = $result }
+        $expected = if ($run.name -eq 'it-ci') { 5 } else { [int]$data.total_count }
+        if ($complete -and $expected -gt 0 -and $result.Count -eq $expected -and $run.status -eq 'completed' -and
+            !($result | Where-Object { $_.status -ne 'completed' -or !$_.runnerId })) { $jobCache[$cacheKey] = $result }
         return $result
     }
 
@@ -160,7 +163,7 @@ $fetch = {
         foreach ($x in (ConvertFrom-Json $json)) {
             if ($starts[$x.url]) { $x.createdAt = $starts[$x.url] }
             if ($prs[$x.url]) { $x | Add-Member prNumber ([int]$prs[$x.url]) }
-            if ($full -match '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$' -and ($x.name -eq 'it-ci' -or $x.status -ne 'completed')) {
+            if ($full -match '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$' -and ($mappedRepos.ContainsKey($full) -or $x.name -eq 'it-ci' -or $x.status -ne 'completed')) {
                 try { $tasks = @(Get-WidgetJobs $x); $x | Add-Member -NotePropertyName ciJobs -NotePropertyValue $tasks }
                 catch { $x | Add-Member jobError $true }
             }
@@ -232,7 +235,7 @@ $TF = [Windows.Forms.TextFormatFlags]
 $flags = $TF::SingleLine -bor $TF::VerticalCenter -bor $TF::EndEllipsis -bor $TF::NoPrefix
 
 $form = New-Object Windows.Forms.Form -Property @{
-    Text = 'CI 현황'; TopMost = $true; Font = $fontBody; Size = '956,640'; MinimumSize = '720,260'
+    Text = 'CI 현황'; TopMost = $true; Font = $fontBody; Size = '1024,640'; MinimumSize = '720,260'
     BackColor = $T.bg; ForeColor = $T.fg
 }
 $wa = [Windows.Forms.Screen]::PrimaryScreen.WorkingArea
@@ -287,7 +290,7 @@ $list = New-Object Windows.Forms.ListView -Property @{
 }
 $rowHeight = New-Object Windows.Forms.ImageList -Property @{ ImageSize = '1,28' }   # 행 높이 확보용
 $list.SmallImageList = $rowHeight
-foreach ($c in @(('상태', 96), ('저장소 / 실행기', 148), ('내용', 300), ('브랜치 / 단계', 172), ('시작', 56), ('걸린 시간', 90))) {
+foreach ($c in @(('상태', 86), ('검사 PC', 148), ('저장소 / 실행기', 145), ('내용', 300), ('브랜치 / 단계', 152), ('시작', 56), ('걸린 시간', 90))) {
     [void]$list.Columns.Add($c[0], $c[1])
 }
 # 안내 띠: gh가 없거나 로그인이 안 되어 있을 때 머리 아래에 원인과 해결 버튼을 띄운다
@@ -351,6 +354,41 @@ function Update-FixPanel {
     Place-Fix
 }
 
+# Repository runner IDs and names verified together. Never infer the host from a workflow or label.
+$pcByRunner = @{}
+$mappedRepos = @{}
+$pcTones = @{}
+foreach ($entry in $cfg.runnerAliases) {
+    if (!$entry -or $entry.repo -notmatch '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$' -or
+        [string]$entry.id -notmatch '^[1-9][0-9]*$' -or !$entry.name -or !$entry.pc) { continue }
+    $key = "$($entry.repo)/$($entry.id)/$($entry.name)"
+    $mappedRepos[$entry.repo] = $true
+    if ($pcByRunner.ContainsKey($key) -and $pcByRunner[$key] -ne $entry.pc) {
+        $pcByRunner[$key] = '미확인'
+        continue
+    }
+    $pcByRunner[$key] = [string]$entry.pc
+    if (!$pcTones.ContainsKey($entry.pc)) {
+        $pcTones[$entry.pc] = if ($pcTones.Count % 2) { C '#C4A3FF' } else { $T.running }
+    }
+}
+function Get-CheckPC($jobs, $status, $failed) {
+    if ($failed) { return '미확인' }
+    $names = @()
+    foreach ($job in $jobs) {
+        if (!$job) { continue }
+        if ($job.runnerId -or $job.runner) {
+            $pc = $pcByRunner["$($job.repository)/$($job.runnerId)/$($job.runner)"]
+            if (!$pc) { $pc = '미확인' }
+            if ($names -notcontains $pc) { $names += $pc }
+        } elseif ($job.status -in 'in_progress','completed' -and $job.conclusion -notin 'skipped','cancelled') {
+            if ($names -notcontains '미확인') { $names += '미확인' }
+        }
+    }
+    if ($names.Count) { return (($names | Sort-Object) -join ' / ') }
+    if ($status -in 'waiting','queued','pending','requested') { return '배정 대기' }
+    return '미확인'
+}
 function Render($runs) {
     $now = Get-Date
     $script:problem = @($runs | Where-Object { $_.problem } | ForEach-Object { $_.problem })[0]
@@ -419,8 +457,10 @@ function Render($runs) {
             $title = "$arrow $title"
             if ($x.ciJobs | Where-Object flag -eq 'advisory') { $title = $title.Replace('[it-ci]','[it-ci · 경고]') }
         }
-        $it = Add-Row 'run' @($st[0], $x.repo, $title, $x.headBranch, $start.ToString('HH:mm'), (Span ($end - $start))) @{ url = $x.url; tone = $st[1]; hollow = $st[2]; expand=$isIT; open=$opened }
-        $it.ToolTipText = "$($x.name)`n$title`n$($x.headBranch)"
+        $pc = if (!$x.ciJobs -and !$x.jobError -and $x.status -eq 'completed') { '—' } else { Get-CheckPC $x.ciJobs $x.status $x.jobError }
+        $it = Add-Row 'run' @($st[0], $pc, $x.repo, $title, $x.headBranch, $start.ToString('HH:mm'), (Span ($end - $start))) @{ url = $x.url; tone = $st[1]; hollow = $st[2]; expand=$isIT; open=$opened }
+        $sources = @($x.ciJobs | Where-Object runner | ForEach-Object { "$($_.runner) (ID $($_.runnerId))" } | Sort-Object -Unique) -join ', '
+        $it.ToolTipText = "$pc  $sources`n$($x.name)`n$title`n$($x.headBranch)"
         if ($x.url -eq $sel) { $it.Selected = $true }
         if ($opened) {
             $labels = [ordered]@{gitleaks='Gitleaks'; rulecheck='Rulecheck'; 'sbom-grype-license'='SBOM · Grype · License'; 'semgrep-alert'='Semgrep'; summary='Summary'}
@@ -440,8 +480,9 @@ function Render($runs) {
                 }
                 $detail = if ($j.step) { $j.step } elseif ($j.flag -eq 'advisory') { '검사 경고 있음' } elseif ($j.flag -eq 'unverified') { '경고 조회 실패' } elseif ($phase -eq 'unknown') { '정보 없음' } else { '' }
                 $url = if ($j.url -match '^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/actions/runs/\d+/job/\d+$') { $j.url } else { $x.url }
-                $child = Add-Row 'run' @($statusInfo[0],$j.runner,"    └  $label",$detail,$clock,$elapsed) @{url=$url;tone=$statusInfo[1];hollow=$statusInfo[2];child=$true}
-                $child.ToolTipText = "$label · $($statusInfo[0])`n$detail`n$($x.headBranch)"
+                $jobPC = Get-CheckPC $j $phase $x.jobError
+                $child = Add-Row 'run' @($statusInfo[0],$jobPC,$j.runner,"    └  $label",$detail,$clock,$elapsed) @{url=$url;tone=$statusInfo[1];hollow=$statusInfo[2];child=$true}
+                $child.ToolTipText = "$jobPC  $($j.runner)`n$label · $($statusInfo[0])`n$detail`n$($x.headBranch)"
                 if ($url -eq $sel -and $url -ne $x.url) { $child.Selected = $true }
             }
         }
@@ -558,8 +599,10 @@ $list.Add_DrawItem({
             $r = New-Object Drawing.Rectangle(($x + 26), $e.Bounds.Y, ($cw - 28), $e.Bounds.Height)
             [Windows.Forms.TextRenderer]::DrawText($g, $text, $fontBold, $r, $tone, $flags)
         } else {
-            $font = if ($i -ge 4) { $fontNum } else { $fontBody }
-            $color = if ($i -in 1, 2) { $T.fg } else { $T.muted }
+            $font = if ($i -ge 5) { $fontNum } elseif ($i -eq 1) { $fontBold } else { $fontBody }
+            $color = if ($i -eq 1 -and $pcTones.ContainsKey($text)) { $pcTones[$text] }
+                     elseif ($i -in 2,3 -or ($i -eq 1 -and $text -like '*/*')) { $T.fg }
+                     else { $T.muted }
             $r = New-Object Drawing.Rectangle(($x + 10), $e.Bounds.Y, ($cw - 14), $e.Bounds.Height)
             [Windows.Forms.TextRenderer]::DrawText($g, $text, $font, $r, $color, $flags)
         }
@@ -1007,7 +1050,7 @@ $script:jobCache = @{}
 function Start-Fetch {
     if (!$script:job -and $script:jobCache.Count -gt 180) { $script:jobCache.Clear() }
     if ($script:job) { return }
-    $script:job = [powershell]::Create().AddScript($fetch).AddArgument($Org).AddArgument($Repos).AddArgument($script:jobCache)
+    $script:job = [powershell]::Create().AddScript($fetch).AddArgument($Org).AddArgument($Repos).AddArgument($script:jobCache).AddArgument($mappedRepos)
     $script:handle = $script:job.BeginInvoke()
     $script:loading = $true; $btn.Enabled = $false; $btn.Text = '불러오는 중'; $head.Invalidate()
 }
@@ -1091,7 +1134,7 @@ $pin.Add_CheckedChanged({ $form.TopMost = $pin.Checked })
 $list.Add_MouseClick({
     param($sender,$e)
     $hit=$list.HitTest($e.Location)
-    if ($hit.Item -and $hit.Item.Tag.expand -and $hit.SubItem -eq $hit.Item.SubItems[2]) {
+    if ($hit.Item -and $hit.Item.Tag.expand -and $hit.SubItem -eq $hit.Item.SubItems[3]) {
         $script:expanded[$hit.Item.Tag.url] = !$hit.Item.Tag.open
         Set-Filter $script:filter
     }
@@ -1125,8 +1168,8 @@ $head.Add_MouseMove({
 })
 # '내용' 칸이 남는 폭을 채워 머리글 오른쪽에 빈 칸(흰 띠)이 생기지 않게 한다
 function Fit-Columns {
-    $other = 0; foreach ($i in 0, 1, 3, 4, 5) { $other += $list.Columns[$i].Width }
-    $list.Columns[2].Width = [Math]::Max(160, $list.ClientSize.Width - $other - 1)
+    $other = 0; foreach ($i in 0, 1, 2, 4, 5, 6) { $other += $list.Columns[$i].Width }
+    $list.Columns[3].Width = [Math]::Max(160, $list.ClientSize.Width - $other - 1)
 }
 $list.Add_Resize({ Fit-Columns })
 # 테두리 방식을 바꾸면 창 핸들이 다시 만들어질 수 있어 그때마다 어두운 제목 표시줄을 다시 건다
